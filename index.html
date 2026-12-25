@@ -305,9 +305,7 @@
   </div>
 
   <script>
-    const AUTH_PIN = '0103';
-    const API_URL = 'api.php'; 
-    const PUSHPLUS_TOKEN = '15c930c436d748f7819f246423ffa790';
+    const API_URL = 'api.php';
     const USERS = ['阿桂', '小李', '小王'];
     const CURRENCIES = { US: '$', HK: 'HK$', CN: '¥' };
     let FX_RATES = { US: 1.0, HK: 7.80, CN: 7.20 }; 
@@ -325,17 +323,31 @@
     ];
 
     let currentPrices = {}; 
+    let liveQuoteReady = {};
     let activeView = '阿桂'; 
     let selectedStockSymbol = ''; 
     let currentMarketTab = 'ALL';
     let db = { accounts: {}, fxRates: null, fxLastUpdate: 0 }; 
     let isUserTyping = false; 
 
+    function r2(v) {
+      const n = Number(v || 0);
+      if (!Number.isFinite(n)) return 0;
+      return (n < 0 ? -1 : 1) * Math.round(Math.abs(n) * 100 + 1e-8) / 100;
+    }
+
+    function escHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
     // ================= 微信实时推送函数 (PushPlus) =================
     function sendWeChatNotify(title, content) {
-      if (!PUSHPLUS_TOKEN) return;
-      const url = `https://www.pushplus.plus/send?token=${PUSHPLUS_TOKEN}&title=${encodeURIComponent(title)}&content=${encodeURIComponent(content)}&template=html`;
-      fetch(url, { mode: 'no-cors' }).catch(() => {});
+      fetch(`${API_URL}?action=push`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, content })
+      }).catch(() => {});
     }
 
     window.onload = () => { window.addEventListener('resize', renderChart); };
@@ -343,28 +355,46 @@
     function acceptDisclaimer() {
       const screen = document.getElementById('disclaimer-screen');
       screen.style.opacity = '0';
-      setTimeout(() => {
+      setTimeout(async () => {
         screen.style.display = 'none';
-        if (localStorage.getItem('jj_auth_pin') === AUTH_PIN) {
-          document.getElementById('loading-overlay').style.display = 'flex';
-          initCloudSystem();
-        } else {
-          document.getElementById('lock-screen').style.display = 'flex';
-        }
+        try {
+          const st = await fetch(`${API_URL}?action=status`, { credentials: 'same-origin' }).then(r => r.json());
+          if (st && st.authed) {
+            document.getElementById('loading-overlay').style.display = 'flex';
+            initCloudSystem();
+            return;
+          }
+        } catch (_) {}
+        document.getElementById('lock-screen').style.display = 'flex';
       }, 400);
     }
 
-    function verifyPin() {
-      const pin = document.getElementById('pin-input').value;
-      if (pin === AUTH_PIN) {
-        localStorage.setItem('jj_auth_pin', AUTH_PIN);
-        document.getElementById('lock-screen').style.display = 'none';
-        document.getElementById('loading-overlay').style.display = 'flex';
-        initCloudSystem();
-      } else {
-        document.getElementById('pin-error').style.display = 'block';
-        document.getElementById('pin-input').value = '';
+    async function verifyPin() {
+      const pinEl = document.getElementById('pin-input');
+      const errEl = document.getElementById('pin-error');
+      const pin = pinEl.value;
+      errEl.style.display = 'none';
+      try {
+        const res = await fetch(`${API_URL}?action=login`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (res.ok && j.authed) {
+          try { localStorage.removeItem('jj_auth_pin'); } catch (_) {}
+          document.getElementById('lock-screen').style.display = 'none';
+          document.getElementById('loading-overlay').style.display = 'flex';
+          initCloudSystem();
+          return;
+        }
+        errEl.textContent = j.message || '密码错误，请重试';
+      } catch (_) {
+        errEl.textContent = '验证请求失败，请检查网络';
       }
+      errEl.style.display = 'block';
+      pinEl.value = '';
     }
 
     document.addEventListener('focusin', (e) => { if(e.target.tagName === 'INPUT' && e.target.id !== 'pin-input') isUserTyping = true; });
@@ -372,7 +402,7 @@
 
     async function initCloudSystem() {
       try {
-        const response = await fetch(API_URL);
+        const response = await fetch(API_URL, { credentials: 'same-origin' }); if (response.status === 401) { document.getElementById('loading-overlay').style.display = 'none'; document.getElementById('lock-screen').style.display = 'flex'; return; }
         const data = await response.json();
         if (data && data.accounts && data.accounts['阿桂']) { db = data; } else { db.accounts = {}; }
 
@@ -398,13 +428,15 @@
         for (const u in db.accounts) {
           if(!USERS.includes(u)) continue; 
           for (const sym in db.accounts[u].portfolio) {
-            if (!currentPrices[sym]) currentPrices[sym] = { price: 10.00, prev: 10.00 };
+            const pObj = db.accounts[u].portfolio[sym];
+            const avgLocal = (pObj && pObj.shares > 0) ? ((pObj.costUSD / pObj.shares) * (FX_RATES[pObj.market] || 1)) : 0;
+            if (!currentPrices[sym]) currentPrices[sym] = { price: avgLocal, prev: avgLocal };
           }
         }
         
         renderMarketList();
         switchView('阿桂');
-        fetchRealPrices().then(() => { USERS.forEach(user => recordChartSnapshot(db.accounts[user], false)); }); 
+        fetchRealPrices().then(() => { USERS.forEach(user => recordChartSnapshot(db.accounts[user], false, user)); }); 
         setInterval(fetchRealPrices, 4000); 
       } catch (error) {
         alert("⚠️ 无法连接云端！请确保 api.php 已经部署在服务器。");
@@ -413,52 +445,90 @@
     }
 
     async function resetAccount() {
+      if (activeView === '总览' || !db.accounts[activeView]) return;
       if(confirm(`⚠️ 确定要重置【${activeView}】的账户吗？\n\n此操作将清空该账户的所有持仓和交易记录，并将资金强制恢复为干净的初始本金 $2000.00。`)) {
-        const account = db.accounts[activeView];
+        const targetUser = activeView;
+        const account = db.accounts[targetUser];
         account.principal = 2000.00; account.cash = 2000.00; account.withdrawn = 0.00;
         account.portfolio = {}; account.history = []; account.chart = [];
-        await saveToCloud();
+        await saveToCloud(targetUser);
         updateUIDiscreetly();
-        alert(`✅ [${activeView}] 的账户已成功洗白，资金已恢复至 $2000.00！`);
+        alert(`✅ [${targetUser}] 的账户已成功洗白，资金已恢复至 $2000.00！`);
       }
     }
 
     async function fetchExchangeRates() {
       try {
-        const res = await fetch(`${API_URL}?action=fx`);
+        const res = await fetch(`${API_URL}?action=fx`, { credentials: 'same-origin' });
         const result = await res.json();
         if (result.status === 'success' && result.rates) {
           FX_RATES.CN = result.rates.CN; FX_RATES.HK = result.rates.HK;
           db.fxRates = { CN: FX_RATES.CN, HK: FX_RATES.HK }; db.fxLastUpdate = Date.now();
-          await saveToCloud();
+          await fetch(`${API_URL}?action=save_fx`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fxRates: db.fxRates, fxLastUpdate: db.fxLastUpdate }),
+          }).catch(() => {});
         }
       } catch(e) {}
     }
 
-    async function saveToCloud() {
+    async function saveToCloud(targetUser = null) {
+      const userKey = targetUser || (activeView !== '总览' ? activeView : null);
       const statusEl = document.getElementById('cloud-status');
       statusEl.innerHTML = `<div class="cloud-dot" style="background:orange"></div> 同步中...`;
       try {
-        await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(db) });
+        let svRes;
+        if (userKey && db.accounts && db.accounts[userKey]) {
+          svRes = await fetch(`${API_URL}?action=save_account`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user: userKey,
+              account: db.accounts[userKey],
+              fxRates: db.fxRates,
+              fxLastUpdate: db.fxLastUpdate,
+            }),
+          });
+        } else {
+          svRes = await fetch(API_URL, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(db),
+          });
+        }
+        if (!svRes.ok) throw new Error('HTTP ' + svRes.status);
+        const svJson = await svRes.json().catch(() => null);
+        if (svJson && svJson.db && svJson.db.accounts) {
+          for (const k of Object.keys(svJson.db.accounts)) {
+            if (k !== userKey) db.accounts[k] = svJson.db.accounts[k];
+          }
+        }
         statusEl.innerHTML = `<div class="cloud-dot"></div> 云端已同步`;
       } catch (error) {
         statusEl.innerHTML = `<div class="cloud-dot" style="background:var(--apple-red)"></div> 同步失败`;
       }
     }
 
-    function recordChartSnapshot(account, force = false) {
+    function recordChartSnapshot(account, force = false, userKey = null) {
       if(!account || !account.chart) return;
       let stockVal = 0;
       for (const [sym, d] of Object.entries(account.portfolio)) {
-        if (d.shares > 0) stockVal += (d.shares * (currentPrices[sym] ? currentPrices[sym].price : 0)) / FX_RATES[d.market];
+        if (d.shares > 0) {
+          if (!liveQuoteReady[sym]) return;
+          stockVal += (d.shares * (currentPrices[sym] ? currentPrices[sym].price : 0)) / FX_RATES[d.market];
+        }
       }
-      const totalAsst = account.cash + stockVal;
+      const totalAsst = r2(account.cash + stockVal);
       const now = Date.now();
       const lastPoint = account.chart.length > 0 ? account.chart[account.chart.length - 1] : null;
       if (force || !lastPoint || (now - lastPoint.ts > 3600000)) {
         account.chart.push({ ts: now, value: totalAsst });
         if(account.chart.length > 100) account.chart.shift(); 
-        if(force) saveToCloud(); 
+        if(force) saveToCloud(userKey); 
       }
       renderChart();
     }
@@ -552,14 +622,22 @@
           Array.from(symbolsToFetch).forEach(sym => {
             const tSym = getTencentSymbol(sym);
             const realData = result.prices[tSym];
-            if (realData && (!currentPrices[sym] || currentPrices[sym].price !== realData.price)) {
-              currentPrices[sym] = { price: realData.price, prev: realData.prev > 0 ? realData.prev : realData.price };
-              hasPriceChanged = true;
-              const el = document.getElementById(`price-${sym}`);
-              if(el) { el.style.color = 'var(--apple-green)'; setTimeout(()=> el.style.color = '', 1000); }
+            if (realData && realData.price > 0) {
+              const prevChanged = !liveQuoteReady[sym] || !currentPrices[sym] || currentPrices[sym].price !== realData.price;
+              liveQuoteReady[sym] = true;
+              if (prevChanged) {
+                currentPrices[sym] = { price: realData.price, prev: realData.prev > 0 ? realData.prev : realData.price };
+                hasPriceChanged = true;
+                const el = document.getElementById(`price-${sym}`);
+                if(el) { el.style.color = 'var(--apple-green)'; setTimeout(()=> el.style.color = '', 1000); }
+              }
             }
           });
           if (hasPriceChanged) updateUIDiscreetly();
+          else if (selectedStockSymbol && !liveQuoteReady[selectedStockSymbol]) {
+            const pEl = document.getElementById('desk-price');
+            if (pEl && pEl.innerText === '行情获取中...') pEl.innerText = '未查到行情';
+          }
         }
       } catch (e) {}
     }
@@ -595,7 +673,7 @@
     }
 
     function parseSymbolInfo(raw) {
-      let s = raw.toUpperCase().trim();
+      let s = String(raw || '').toUpperCase().replace(/[^A-Z0-9._-]/g, '').slice(0, 16);
       if (/^\d{4}$/.test(s)) return { symbol: `${s}.HK`, market: 'HK' };
       if (/^\d{6}$/.test(s)) return { symbol: s, market: 'CN' };
       if (s.includes('.HK')) return { symbol: s, market: 'HK' };
@@ -628,14 +706,15 @@
         const curSym = CURRENCIES[market]; const isSelected = selectedStockSymbol === symbol ? 'selected' : '';
         const price = currentPrices[symbol] ? currentPrices[symbol].price : 0;
         const chg = getChangeInfo(symbol);
+        const safeSym = escHtml(symbol);
         html += `
-          <div class="stock-row ${isSelected}" id="row-${symbol}" onclick="selectStock('${symbol}')">
+          <div class="stock-row ${isSelected}" id="row-${safeSym}" data-sym="${safeSym}" onclick="selectStock(this.dataset.sym)">
             <div>
-              <div class="symbol">${symbol} <span style="font-size: 10px; padding: 2px 4px; background: rgba(142, 142, 147, 0.12); color: var(--text-muted); border-radius: 4px; margin-left: 4px;">${market}</span></div>
-              <div class="company">${name}</div>
+              <div class="symbol">${safeSym} <span style="font-size: 10px; padding: 2px 4px; background: rgba(142, 142, 147, 0.12); color: var(--text-muted); border-radius: 4px; margin-left: 4px;">${escHtml(market)}</span></div>
+              <div class="company">${escHtml(name)}</div>
             </div>
             <div class="price-box">
-                <div class="price" id="price-${symbol}">${curSym}${price.toFixed(2)}</div>
+                <div class="price" id="price-${safeSym}">${curSym}${price.toFixed(2)}</div>
                 <div class="change-badge ${chg.cls}">${chg.sign}${chg.pct.toFixed(2)}%</div>
             </div>
           </div>`;
@@ -646,8 +725,13 @@
 
     function switchMarketCategory(category) {
       currentMarketTab = category;
-      document.querySelectorAll('.m-tab').forEach(t => t.classList.remove('active'));
-      event.target.classList.add('active');
+      document.querySelectorAll('.m-tab').forEach(t => {
+        const match = (category === 'ALL' && t.innerText.includes('全部'))
+          || (category === 'US' && t.innerText.includes('美股'))
+          || (category === 'HK' && t.innerText.includes('港股'))
+          || (category === 'CN' && t.innerText.includes('A股'));
+        t.classList.toggle('active', match);
+      });
       filterStocks();
     }
 
@@ -691,19 +775,27 @@
         return;
       }
       const parsed = parseSymbolInfo(rawInput);
+      if (!parsed.symbol) return;
       selectedStockSymbol = parsed.symbol;
       const foundRow = document.getElementById(`row-${selectedStockSymbol}`);
       if (foundRow) { selectStock(selectedStockSymbol); } else {
         document.getElementById('desk-company').innerText = `自选证券 (${parsed.market})`;
         document.getElementById('desk-change-badge').style.display = 'none';
-        if (!currentPrices[selectedStockSymbol]) currentPrices[selectedStockSymbol] = { price: 10.00, prev: 10.00 }; 
-        document.getElementById('desk-price').innerText = `${CURRENCIES[parsed.market]}${currentPrices[selectedStockSymbol].price.toFixed(2)}`;
-        calculateEstCost(); fetchRealPrices(); 
+        if (liveQuoteReady[selectedStockSymbol] && currentPrices[selectedStockSymbol]) {
+          document.getElementById('desk-price').innerText = `${CURRENCIES[parsed.market]}${currentPrices[selectedStockSymbol].price.toFixed(2)}`;
+          calculateEstCost();
+        } else {
+          document.getElementById('desk-price').innerText = '行情获取中...';
+          document.getElementById('est-cost-display').innerHTML = `折合消耗 (USD): <span>等待实时报价...</span>`;
+          fetchRealPrices();
+        }
       }
     }
 
     function setBuyQty(pct) {
-      if (!selectedStockSymbol || !currentPrices[selectedStockSymbol]) return alert('请先选择标的！');
+      if (!selectedStockSymbol || !liveQuoteReady[selectedStockSymbol] || !currentPrices[selectedStockSymbol] || currentPrices[selectedStockSymbol].price <= 0) {
+        return alert('⚠️ 请先选择标的并等待实时行情加载完成！');
+      }
       const account = db.accounts[activeView];
       const market = parseSymbolInfo(selectedStockSymbol).market;
       const priceUSD = currentPrices[selectedStockSymbol].price / FX_RATES[market];
@@ -720,10 +812,10 @@
     }
 
     function calculateEstCost() {
-      if (!selectedStockSymbol || !currentPrices[selectedStockSymbol]) return;
+      if (!selectedStockSymbol || !liveQuoteReady[selectedStockSymbol] || !currentPrices[selectedStockSymbol] || currentPrices[selectedStockSymbol].price <= 0) return;
       const shares = parseInt(document.getElementById('trade-qty').value) || 0;
       const market = parseSymbolInfo(selectedStockSymbol).market;
-      const usdCost = (shares * currentPrices[selectedStockSymbol].price) / FX_RATES[market];
+      const usdCost = r2((shares * currentPrices[selectedStockSymbol].price) / FX_RATES[market]);
       document.getElementById('est-cost-display').innerHTML = `折合消耗 (USD): <span>$${usdCost.toFixed(2)}</span>`;
     }
 
@@ -737,26 +829,30 @@
     }
 
     async function executeBuy() {
-      if (!selectedStockSymbol || !currentPrices[selectedStockSymbol]) return alert('请先选择标的！');
+      if (!selectedStockSymbol || !liveQuoteReady[selectedStockSymbol] || !currentPrices[selectedStockSymbol] || currentPrices[selectedStockSymbol].price <= 0) {
+        return alert('⚠️ 尚未获取到该标的实时有效行情（或代码无效），禁止按默认价买入！');
+      }
       const shares = parseInt(document.getElementById('trade-qty').value);
       if (isNaN(shares) || shares <= 0) return alert('数量无效！');
+      const targetUser = activeView;
+      if (targetUser === '总览' || !db.accounts[targetUser]) return;
       const market = parseSymbolInfo(selectedStockSymbol).market;
       const price = currentPrices[selectedStockSymbol].price;
-      const usdCost = (shares * price) / FX_RATES[market];
-      const account = db.accounts[activeView];
-      if (account.cash < usdCost) return alert(`⚠️ 购买力不足！需: $${usdCost.toFixed(2)}\n可用: $${account.cash.toFixed(2)}`);
+      const usdCost = r2((shares * price) / FX_RATES[market]);
+      const account = db.accounts[targetUser];
+      if (account.cash + 1e-6 < usdCost) return alert(`⚠️ 购买力不足！需: $${usdCost.toFixed(2)}\n可用: $${account.cash.toFixed(2)}`);
 
-      account.cash -= usdCost;
+      account.cash = Math.max(0, r2(account.cash - usdCost));
       if (!account.portfolio[selectedStockSymbol]) account.portfolio[selectedStockSymbol] = { shares: 0, costUSD: 0, market: market };
       account.portfolio[selectedStockSymbol].shares += shares;
-      account.portfolio[selectedStockSymbol].costUSD += usdCost;
+      account.portfolio[selectedStockSymbol].costUSD = r2(account.portfolio[selectedStockSymbol].costUSD + usdCost);
       
       pushHistory(account, '买入', selectedStockSymbol, shares, price, usdCost, market);
-      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true); 
+      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true, targetUser); 
 
       sendWeChatNotify(
-        `📈 JJ投资 [${activeView}] 买入 ${selectedStockSymbol}`,
-        `<b>操作人：</b>${activeView}<br><b>动作：</b>买入建仓<br><b>标的：</b>${getStockName(selectedStockSymbol)} (${selectedStockSymbol})<br><b>数量：</b>${shares} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>消耗金额：</b>$${usdCost.toFixed(2)} USD<br><b>剩余购买力：</b>$${account.cash.toFixed(2)} USD`
+        `📈 JJ投资 [${targetUser}] 买入 ${selectedStockSymbol}`,
+        `<b>操作人：</b>${escHtml(targetUser)}<br><b>动作：</b>买入建仓<br><b>标的：</b>${escHtml(getStockName(selectedStockSymbol))} (${escHtml(selectedStockSymbol)})<br><b>数量：</b>${shares} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>消耗金额：</b>$${usdCost.toFixed(2)} USD<br><b>剩余购买力：</b>$${account.cash.toFixed(2)} USD`
       );
       
       const btn = document.querySelector('.trade-actions button');
@@ -765,77 +861,106 @@
     }
 
     async function sellStock(symbol) {
-      const sharesToSell = parseInt(document.getElementById(`sell-qty-${symbol}`).value);
-      const account = db.accounts[activeView];
+      const targetUser = activeView;
+      if (targetUser === '总览' || !db.accounts[targetUser]) return;
+      const account = db.accounts[targetUser];
       const stockData = account.portfolio[symbol];
+      if (!stockData) return;
+      if (!liveQuoteReady[symbol] || !currentPrices[symbol] || currentPrices[symbol].price <= 0) {
+        return alert('⚠️ 正在获取该持仓实时行情，请稍候 1 秒重试！');
+      }
+      const sharesToSell = parseInt(document.getElementById(`sell-qty-${symbol}`).value);
       if (isNaN(sharesToSell) || sharesToSell <= 0) return alert('数量无效！');
       if (sharesToSell > stockData.shares) return alert(`⚠️ 超过持仓限制！`);
 
       const market = stockData.market;
       const price = currentPrices[symbol].price;
-      const usdRevenue = (sharesToSell * price) / FX_RATES[market];
-      const costPerShareUSD = stockData.costUSD / stockData.shares;
-      const profitUSD = usdRevenue - (costPerShareUSD * sharesToSell);
+      const usdRevenue = r2((sharesToSell * price) / FX_RATES[market]);
+      const costRemoved = sharesToSell === stockData.shares ? stockData.costUSD : r2((stockData.costUSD / stockData.shares) * sharesToSell);
+      const profitUSD = r2(usdRevenue - costRemoved);
       
       stockData.shares -= sharesToSell;
-      stockData.costUSD -= (costPerShareUSD * sharesToSell);
-      account.cash += usdRevenue;
+      stockData.costUSD = Math.max(0, r2(stockData.costUSD - costRemoved));
+      account.cash = r2(account.cash + usdRevenue);
       if (stockData.shares === 0) delete account.portfolio[symbol];
       
       pushHistory(account, '普通卖出', symbol, sharesToSell, price, usdRevenue, market);
-      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true);
+      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true, targetUser);
 
       sendWeChatNotify(
-        `📉 JJ投资 [${activeView}] 卖出 ${symbol}`,
-        `<b>操作人：</b>${activeView}<br><b>动作：</b>普通卖出平仓<br><b>标的：</b>${getStockName(symbol)} (${symbol})<br><b>数量：</b>${sharesToSell} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>回笼资金：</b>$${usdRevenue.toFixed(2)} USD<br><b>本笔盈亏：</b>${profitUSD >= 0 ? '+' : ''}$${profitUSD.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
+        `📉 JJ投资 [${targetUser}] 卖出 ${symbol}`,
+        `<b>操作人：</b>${escHtml(targetUser)}<br><b>动作：</b>普通卖出平仓<br><b>标的：</b>${escHtml(getStockName(symbol))} (${escHtml(symbol)})<br><b>数量：</b>${sharesToSell} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>回笼资金：</b>$${usdRevenue.toFixed(2)} USD<br><b>本笔盈亏：</b>${profitUSD >= 0 ? '+' : ''}$${profitUSD.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
       );
     }
 
     async function extractStockProfit(symbol) {
-      const account = db.accounts[activeView];
+      const targetUser = activeView;
+      if (targetUser === '总览' || !db.accounts[targetUser]) return;
+      const account = db.accounts[targetUser];
       const stockData = account.portfolio[symbol];
       if(!stockData) return;
+      for (const hSym of Object.keys(account.portfolio)) {
+        if (account.portfolio[hSym].shares > 0 && (!liveQuoteReady[hSym] || !currentPrices[hSym] || currentPrices[hSym].price <= 0)) {
+          return alert('⚠️ 正在同步全部持仓实时行情，请稍候 1 秒重试！');
+        }
+      }
+      let allStockVal = 0;
+      for (const [sKey, sObj] of Object.entries(account.portfolio)) {
+        if (sObj.shares > 0) allStockVal += (sObj.shares * currentPrices[sKey].price) / FX_RATES[sObj.market];
+      }
+      const accountNetProfit = r2((account.cash + allStockVal) - account.principal);
+      if (accountNetProfit <= 0.01) {
+        return alert(`⚠️ 当前账户整体净资产（$${(account.cash + allStockVal).toFixed(2)}）未超过初始本金（$${account.principal.toFixed(2)}），请先选择「普通卖出平仓」回补本金！`);
+      }
       const market = stockData.market;
       const price = currentPrices[symbol].price;
-      const currentValUSD = (stockData.shares * price) / FX_RATES[market];
-      const profitUSD = currentValUSD - stockData.costUSD;
-      const costUSD = stockData.costUSD;
-      if(profitUSD <= 0) return alert('当前没有利润可提取！');
+      const currentValUSD = r2((stockData.shares * price) / FX_RATES[market]);
+      const rawStockProfit = r2(currentValUSD - stockData.costUSD);
+      if(rawStockProfit <= 0.01) return alert('当前没有利润可提取！');
+      const profitUSD = r2(Math.min(rawStockProfit, accountNetProfit));
+      const returnToCashUSD = r2(currentValUSD - profitUSD);
       
-      account.cash += costUSD;
-      account.withdrawn += profitUSD;
+      account.cash = r2(account.cash + returnToCashUSD);
+      account.withdrawn = r2(account.withdrawn + profitUSD);
       const sharesSold = stockData.shares;
       delete account.portfolio[symbol];
       
       pushHistory(account, '提润平仓', symbol, sharesSold, price, profitUSD, market);
-      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true);
+      renderPortfolio(); renderHistory(); recordChartSnapshot(account, true, targetUser);
 
       sendWeChatNotify(
-        `💰 JJ投资 [${activeView}] 提润平仓 ${symbol}`,
-        `<b>操作人：</b>${activeView}<br><b>动作：</b>提取利润并平仓<br><b>标的：</b>${getStockName(symbol)} (${symbol})<br><b>卖出数量：</b>${sharesSold} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>提取利润：</b>+$${profitUSD.toFixed(2)} USD<br><b>退回本金：</b>$${costUSD.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
+        `💰 JJ投资 [${targetUser}] 提润平仓 ${symbol}`,
+        `<b>操作人：</b>${escHtml(targetUser)}<br><b>动作：</b>提取利润并平仓<br><b>标的：</b>${escHtml(getStockName(symbol))} (${escHtml(symbol)})<br><b>卖出数量：</b>${sharesSold} 股<br><b>成交价：</b>${CURRENCIES[market]}${price.toFixed(2)}<br><b>提取利润：</b>+$${profitUSD.toFixed(2)} USD<br><b>退回购买力：</b>$${returnToCashUSD.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
       );
       
-      alert(`🎉 利润提取成功！\n\n已将该股的利润 $${profitUSD.toFixed(2)} 提走！\n投资本金 $${costUSD.toFixed(2)} 已安全退回您的“可用购买力”。`);
+      alert(`🎉 利润提取成功！\n\n已提取可分红净利润 $${profitUSD.toFixed(2)}！\n本金及回补资金 $${returnToCashUSD.toFixed(2)} 已安全退回“可用购买力”。`);
     }
 
     async function withdrawProfit() {
-      const account = db.accounts[activeView];
+      const targetUser = activeView;
+      if (targetUser === '总览' || !db.accounts[targetUser]) return;
+      const account = db.accounts[targetUser];
       let stockVal = 0;
       for (const [sym, d] of Object.entries(account.portfolio)) {
-        if (d.shares > 0) stockVal += (d.shares * (currentPrices[sym] ? currentPrices[sym].price : 0)) / FX_RATES[d.market];
+        if (d.shares > 0) {
+          if (!liveQuoteReady[sym] || !currentPrices[sym] || currentPrices[sym].price <= 0) {
+            return alert('⚠️ 正在同步全部持仓实时行情，请稍候 1 秒重试！');
+          }
+          stockVal += (d.shares * currentPrices[sym].price) / FX_RATES[d.market];
+        }
       }
-      const accountNetProfit = (account.cash + stockVal) - account.principal;
-      if (accountNetProfit > 0) {
-        const withdrawable = Math.min(accountNetProfit, account.cash);
-        if (withdrawable <= 0) return alert('现金不足，利润都在股票里，请先卖出股票变现！');
-        account.cash -= withdrawable;
-        account.withdrawn += withdrawable;
+      const accountNetProfit = r2((account.cash + stockVal) - account.principal);
+      if (accountNetProfit > 0.01) {
+        const withdrawable = r2(Math.min(accountNetProfit, account.cash));
+        if (withdrawable <= 0.01) return alert('现金不足，利润都在股票里，请先卖出股票变现！');
+        account.cash = Math.max(0, r2(account.cash - withdrawable));
+        account.withdrawn = r2(account.withdrawn + withdrawable);
         pushHistory(account, '提取闲置利润', 'CASH', 0, 1.0, withdrawable, 'US');
-        renderPortfolio(); renderHistory(); recordChartSnapshot(account, true);
+        renderPortfolio(); renderHistory(); recordChartSnapshot(account, true, targetUser);
 
         sendWeChatNotify(
-          `💵 JJ投资 [${activeView}] 提取闲置利润`,
-          `<b>操作人：</b>${activeView}<br><b>动作：</b>提取账面闲置利润<br><b>提现金额：</b>+$${withdrawable.toFixed(2)} USD<br><b>累计已提现：</b>$${account.withdrawn.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
+          `💵 JJ投资 [${targetUser}] 提取闲置利润`,
+          `<b>操作人：</b>${escHtml(targetUser)}<br><b>动作：</b>提取账面闲置利润<br><b>提现金额：</b>+$${withdrawable.toFixed(2)} USD<br><b>累计已提现：</b>$${account.withdrawn.toFixed(2)} USD<br><b>最新购买力：</b>$${account.cash.toFixed(2)} USD`
         );
         alert(`🎉 成功将账面闲置利润提现 $${withdrawable.toFixed(2)}！`);
       }
@@ -857,14 +982,14 @@
           <div style="display:flex; justify-content:space-between; align-items:center; padding:12px 10px; border-bottom:1px solid var(--border-color); font-size:13px;">
              <div>
                 <div style="font-weight:700; margin-bottom:4px; display:flex; align-items:center; gap:6px;">
-                   <span style="color:white; background:${color}; padding:2px 6px; border-radius:4px; font-size:10px;">${h.type}</span>
-                   <span>${h.name} <span style="color:var(--text-muted); font-size:11px; font-weight:normal;">(${h.symbol})</span></span>
+                   <span style="color:white; background:${color}; padding:2px 6px; border-radius:4px; font-size:10px;">${escHtml(h.type)}</span>
+                   <span>${escHtml(h.name)} <span style="color:var(--text-muted); font-size:11px; font-weight:normal;">(${escHtml(h.symbol)})</span></span>
                 </div>
-                <div style="color:var(--text-muted); font-size:11px;">${h.time}</div>
+                <div style="color:var(--text-muted); font-size:11px;">${escHtml(h.time)}</div>
              </div>
              <div style="text-align:right;">
-                <div style="font-weight:600; font-family:'SF Pro Display';">${h.shares} 股 @ ${h.currency}${h.price.toFixed(2)}</div>
-                <div style="color:var(--text-muted); font-size:11px; margin-top:2px;">${isBuy?'-':'+'}$${h.valUSD.toFixed(2)} USD</div>
+                <div style="font-weight:600; font-family:'SF Pro Display';">${Number(h.shares || 0)} 股 @ ${escHtml(h.currency)}${Number(h.price || 0).toFixed(2)}</div>
+                <div style="color:var(--text-muted); font-size:11px; margin-top:2px;">${isBuy?'-':'+'}$${Number(h.valUSD || 0).toFixed(2)} USD</div>
              </div>
           </div>`;
       });
@@ -886,11 +1011,12 @@
           const curSym = CURRENCIES[data.market];
           const costPerShareLocal = (data.costUSD / data.shares) * FX_RATES[data.market];
           stockValueUSD += currentValUSD;
-          let extractBtnHtml = profitUSD > 0.01 ? `<button class="btn-extract" onclick="extractStockProfit('${symbol}')">💰 提取本单利润 ($${profitUSD.toFixed(2)}) 并平仓</button>` : '';
+          const safeSym = escHtml(symbol);
+          let extractBtnHtml = profitUSD > 0.01 ? `<button class="btn-extract" data-sym="${safeSym}" onclick="extractStockProfit(this.dataset.sym)">💰 提取本单利润 ($${profitUSD.toFixed(2)}) 并平仓</button>` : '';
           html += `
             <div class="port-card">
               <div class="port-header">
-                <div class="port-title"><span class="port-name">${name}</span><span class="port-symbol">${symbol} (${data.market})</span></div>
+                <div class="port-title"><span class="port-name">${escHtml(name)}</span><span class="port-symbol">${safeSym} (${escHtml(data.market)})</span></div>
                 <div class="port-price">${curSym}${localPrice.toFixed(2)}</div>
               </div>
               <div class="port-stats">
@@ -903,13 +1029,13 @@
               </div>
               <div class="port-actions">
                 <div class="quick-btns sell-mode" style="margin-bottom:8px;">
-                    <span onclick="setSellQty('${symbol}', 0.25)">25% 仓位</span>
-                    <span onclick="setSellQty('${symbol}', 0.50)">50% 仓位</span>
-                    <span onclick="setSellQty('${symbol}', 1.0)">Max 满仓</span>
+                    <span data-sym="${safeSym}" onclick="setSellQty(this.dataset.sym, 0.25)">25% 仓位</span>
+                    <span data-sym="${safeSym}" onclick="setSellQty(this.dataset.sym, 0.50)">50% 仓位</span>
+                    <span data-sym="${safeSym}" onclick="setSellQty(this.dataset.sym, 1.0)">Max 满仓</span>
                 </div>
                 <div class="port-actions-inputs">
-                    <input type="number" id="sell-qty-${symbol}" min="1" max="${data.shares}" value="${data.shares}">
-                    <button onclick="sellStock('${symbol}')">普通卖出平仓</button>
+                    <input type="number" id="sell-qty-${safeSym}" min="1" max="${data.shares}" value="${data.shares}">
+                    <button data-sym="${safeSym}" onclick="sellStock(this.dataset.sym)">普通卖出平仓</button>
                 </div>
                 ${extractBtnHtml}
               </div>

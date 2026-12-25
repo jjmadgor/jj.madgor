@@ -110,15 +110,46 @@
             .cell { font-size: 10px; }
             body { padding: 10px 5px 100px 5px; }
         }
+        #gto-lock-gate {
+            position: fixed; inset: 0; background: #050505; z-index: 20000;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        .gto-lock-card {
+            background: #161618; border: 1px solid rgba(255,255,255,0.12); border-radius: 20px;
+            padding: 36px 28px; width: 90%; max-width: 340px; text-align: center;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+        }
+        .gto-lock-card h2 { margin: 0 0 8px; font-size: 20px; color: #f5f5f7; }
+        .gto-lock-card p { margin: 0 0 20px; font-size: 13px; color: #98989d; }
+        .gto-pin-inp {
+            width: 100%; box-sizing: border-box; font-size: 26px; font-weight: 700; text-align: center;
+            letter-spacing: 4px; padding: 10px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.16);
+            background: #000; color: #fff; margin-bottom: 16px; outline: none;
+        }
+        .gto-unlock-btn {
+            width: 100%; background: #0071e3; color: #fff; padding: 12px; border-radius: 12px; font-size: 15px;
+        }
+        .gto-lock-err { color: #ff453a; font-size: 13px; margin-top: 12px; display: none; }
     </style>
+    <script src="gto_data.js"></script>
 </head>
 <body>
 
-    <div class="controls" id="pos-btns">
+    <div id="gto-lock-gate">
+        <div class="gto-lock-card">
+            <h2>身份验证</h2>
+            <p>请输入访问密码解锁</p>
+            <input type="password" id="gto-pin-input" class="gto-pin-inp" placeholder="••••" maxlength="8" onkeypress="if(event.key==='Enter') unlockGto()" />
+            <button type="button" class="gto-unlock-btn" onclick="unlockGto()">解 锁</button>
+            <div id="gto-pin-err" class="gto-lock-err">密码错误，请重试</div>
+        </div>
+    </div>
+
+    <div class="controls" id="pos-btns" style="display:none;">
         <!-- 按钮由JS动态生成 -->
     </div>
 
-    <div class="grid-container" id="matrix"></div>
+    <div class="grid-container" id="matrix" style="display:none;"></div>
 
     <!-- 手机端沉浸式底部面板 -->
     <div id="bottom-panel">
@@ -138,21 +169,59 @@
         // 声明一个空字典用于存放从外部加载的数据
         let db = {};
 
-        // 异步获取外部 JSON 数据 (架构解耦核心)
+        // 异步获取外部 JSON 数据，回退读取同目录 gto_data.js
         async function loadData() {
             try {
-                // 在本地开发时，由于浏览器跨域限制，这里可能会报错。
-                // 推上 GitHub Pages 后，fetch 会完美执行。
-                // 作为兜底，你可以把上个版本的静态字典写在这里当 fallback。
                 const response = await fetch('data/rfi_100bb.json'); 
                 if (response.ok) {
                     db = await response.json();
+                } else if (typeof window_gtoData !== 'undefined' && window_gtoData['6max']) {
+                    db = window_gtoData['6max'];
                 }
             } catch (error) {
-                console.error("加载外部数据失败，请确保运行在服务器环境下:", error);
+                if (typeof window_gtoData !== 'undefined' && window_gtoData['6max']) {
+                    db = window_gtoData['6max'];
+                }
             }
+            document.getElementById('gto-lock-gate').style.display = 'none';
+            document.getElementById('pos-btns').style.display = 'flex';
+            document.getElementById('matrix').style.display = 'grid';
             renderPositions();
             renderMatrix();
+        }
+
+        async function unlockGto() {
+            const inp = document.getElementById('gto-pin-input');
+            const err = document.getElementById('gto-pin-err');
+            err.style.display = 'none';
+            try {
+                const res = await fetch('api.php?action=login', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pin: inp.value })
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.authed) {
+                    loadData();
+                    return;
+                }
+                err.innerText = j.message || '密码错误，请重试';
+            } catch (_) {
+                err.innerText = '网络请求失败';
+            }
+            err.style.display = 'block';
+            inp.value = '';
+        }
+
+        async function bootGtoWithAuth() {
+            try {
+                const st = await fetch('api.php?action=status', { credentials: 'same-origin' }).then(r => r.json());
+                if (st && st.authed) {
+                    loadData();
+                    return;
+                }
+            } catch (_) {}
         }
 
         function renderPositions() {
@@ -221,8 +290,8 @@
             }
         });
 
-        // 启动应用
-        loadData();
+        // 启动应用（需通过统一密码锁校验）
+        bootGtoWithAuth();
     </script>
 </body>
 </html>
